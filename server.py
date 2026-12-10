@@ -8,7 +8,8 @@ from PIL import Image
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
-from transformers import AutoModelForImageTextToText, AutoProcessor
+from transformers import (TextIteratorStreamer, AutoModelForImageTextToText, AutoProcessor)
+from fastapi.responses import StreamingResponse
 
 MODEL_DIR = "./liquid-fusion"
 
@@ -63,7 +64,14 @@ class GenerateRequest(BaseModel):
     prompt: str
     max_new_tokens: int = Field(default=2048, ge=1, le=2048)
 
+def ModelExist(model = None):
+    if model is None : 
+        raise HTTPException(
+            status_code=503,
+            detail="Model is not loaded"
+        )
 
+    
 def run_inference(messages, max_new_tokens):
     inputs = processor.apply_chat_template(
         messages,
@@ -121,8 +129,7 @@ def health():
 
 @app.post("/generate")
 async def generate(request: GenerateRequest):
-    if model is None:
-        raise HTTPException(status_code=503, detail="Model is not loaded")
+    ModelExist(model)
 
     messages = [
         {
@@ -153,8 +160,7 @@ async def vision(
     max_new_tokens: int = Form(512),
     file: UploadFile = File(...)
 ):
-    if model is None:
-        raise HTTPException(status_code=503, detail="Model is not loaded")
+    ModelExist(model)
 
     if not 1 <= max_new_tokens <= 1024:
         raise HTTPException(
@@ -191,3 +197,60 @@ async def vision(
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/generate/stream")
+async def generate_stream(request: GenerateRequest):
+    # model exist?
+    ModelExist(model)
+    messages = [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": request.prompt}
+        ]
+    }]
+
+    inputs = processor.apply_chat_template(
+        messages,
+        add_generation_prompt=True,
+        tokenize=True,
+        return_dict=True,
+        return_tensors="pt"
+    )
+    inputs = {
+        key: value.to(model.device) if isinstance(value, torch.Tensor) else value
+        for key, value in inputs.items()
+    }
+
+    streamer = TextIteratorStreamer(
+        processor.tokenizer,
+        skip_prompt=True,
+        skip_special_tokens=True
+    )
+
+    generation_kwargs = {
+        **inputs,
+        "max_new_tokens": request.max_new_tokens,
+        "do_sample": False,
+        "repetition_penalty": 1.05,
+        "use_cache": True,
+        "streamer": streamer
+    }
+
+    def generate():
+        with torch.inference_mode():
+            model.generate(**generation_kwargs)
+
+    def stream():
+        with generation_lock:
+            thread = threading.Thread(target=generate)
+            thread.start()
+
+            for text_chunk in streamer:
+                yield text_chunk
+
+            thread.join()
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/plain"
+    )
